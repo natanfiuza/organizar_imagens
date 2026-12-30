@@ -5,9 +5,11 @@ mesmo tamanho e o mesmo hash MD5 do conteudo. Agrupar primeiro pelo tamanho
 evita calcular o hash de arquivos que nao podem ter duplicata, o que torna a
 varredura mais rapida do que hashear tudo.
 
-Por padrao o script apenas mostra o plano e pede confirmacao antes de mover
-qualquer arquivo. Use --dry-run para so gerar o relatorio, ou --sim para
-executar sem perguntar.
+Por padrao sao movidos somente os arquivos que tem outro com o mesmo MD5;
+imagens unicas ficam na origem (--todos muda isso). O script mostra o plano e
+pede confirmacao antes de mover qualquer arquivo. Use --dry-run para so gerar
+o relatorio, --sim para executar sem perguntar, ou --restaurar para desfazer
+uma execucao anterior a partir do relatorio.
 """
 
 from __future__ import annotations
@@ -113,16 +115,47 @@ def planejar_destinos(imagens: list[ArquivoImagem], destino: Path) -> None:
 def selecionar_para_mover(
     imagens: list[ArquivoImagem],
     duplicatas: dict[str, list[ArquivoImagem]],
-    deduplicar: bool,
+    todos: bool = False,
+    manter_original: bool = False,
 ) -> list[ArquivoImagem]:
-    if not deduplicar:
+    """Por padrao move somente os arquivos que tem outro com o mesmo MD5."""
+    if todos:
         return list(imagens)
-    # Mantem uma copia de cada hash (a mais antiga) e deixa as demais no lugar.
-    repetidas: set[Path] = set()
+    selecionadas: list[ArquivoImagem] = []
     for grupo in duplicatas.values():
         ordenado = sorted(grupo, key=lambda i: (i.modificado_em, str(i.caminho).lower()))
-        repetidas.update(i.caminho for i in ordenado[1:])
-    return [i for i in imagens if i.caminho not in repetidas]
+        # Com --manter-original, a copia mais antiga fica na origem.
+        selecionadas.extend(ordenado[1:] if manter_original else ordenado)
+    return selecionadas
+
+
+def restaurar_do_relatorio(relatorio: Path, dry_run: bool = False) -> int:
+    """Move de volta cada arquivo movido, usando o relatorio CSV gerado."""
+    if not relatorio.is_file():
+        print(f"Relatorio nao encontrado: {relatorio}", file=sys.stderr)
+        return 1
+    with relatorio.open(newline="", encoding="utf-8-sig") as arquivo:
+        linhas = list(csv.DictReader(arquivo, delimiter=";"))
+
+    restaurados = 0
+    ignorados = 0
+    for linha in linhas:
+        if linha.get("movido") != "sim":
+            continue
+        atual = Path(linha["arquivo_destino"])
+        original = Path(linha["arquivo_original"])
+        if not atual.is_file() or original.exists():
+            ignorados += 1
+            continue
+        if dry_run:
+            print(f"Restauraria: {atual} -> {original}")
+        else:
+            original.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(atual), str(original))
+        restaurados += 1
+    acao = "seriam restaurados" if dry_run else "restaurados"
+    print(f"{restaurados} arquivos {acao}; {ignorados} ignorados (ausentes ou destino ocupado).")
+    return 0
 
 
 def escrever_relatorio(
@@ -173,9 +206,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--origem", type=Path, default=ORIGEM_PADRAO)
     parser.add_argument("--destino", type=Path, default=DESTINO_PADRAO)
     parser.add_argument(
-        "--deduplicar",
+        "--todos",
         action="store_true",
-        help="Move so uma copia de cada hash; as duplicatas ficam na origem.",
+        help="Move todas as imagens, nao so as que tem duplicata de MD5.",
+    )
+    parser.add_argument(
+        "--manter-original",
+        "--deduplicar",
+        dest="manter_original",
+        action="store_true",
+        help="Mantem a copia mais antiga de cada grupo na origem e move as demais.",
+    )
+    parser.add_argument(
+        "--restaurar",
+        action="store_true",
+        help="Move de volta os arquivos registrados no relatorio da pasta de destino.",
     )
     parser.add_argument(
         "--dry-run",
@@ -189,13 +234,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    if args.restaurar:
+        return restaurar_do_relatorio(
+            args.destino / "relatorio_duplicatas.csv", dry_run=args.dry_run
+        )
+
     if not args.origem.is_dir():
         print(f"Pasta de origem nao encontrada: {args.origem}", file=sys.stderr)
         return 1
 
     imagens = listar_imagens(args.origem)
     duplicatas = identificar_duplicatas(imagens)
-    para_mover = selecionar_para_mover(imagens, duplicatas, args.deduplicar)
+    para_mover = selecionar_para_mover(
+        imagens, duplicatas, todos=args.todos, manter_original=args.manter_original
+    )
     planejar_destinos(para_mover, args.destino)
 
     total_duplicados = sum(len(grupo) for grupo in duplicatas.values())
